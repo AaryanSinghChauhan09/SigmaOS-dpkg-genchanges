@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg-genchanges
 - **Description:** dpkg-genchanges-compatible .changes file generator
-- **Implementation:** Rust crate — 2 source file(s), ~697 LOC
+- **Implementation:** Rust crate — 2 source file(s), ~1192 LOC
 - **Language:** rust · **Maturity:** Implemented
-- **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** Add AGENTS.md, component CI, generated agent status (2 hours ago)
+- **Tests:** no `tests/` dir · **CI workflows:** 1
+- **Last commit:** genchanges: 'source' arch sorts first in Architecture field (2 minutes ago)
 - **Working tree:** clean
 
 ## Connection status
@@ -29,7 +29,6 @@ Inspired by: dpkg-genchanges (dpkg-dev)
 - Study the named open-source counterpart(s) for interface,
   edge-case, and packaging conventions; adopt what fits SigmaOS
   identity and record deliberate divergences in the wiki.
-
 Fleet-wide rules (apply to every change in this repo):
 
 - SigmaOS-native code and docs only — no upstream project references;
