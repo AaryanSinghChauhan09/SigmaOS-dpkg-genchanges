@@ -11,6 +11,7 @@
 //!   -u DIR, --upload-files-dir DIR   dir with .deb/.dsc/.tar.* (default: ..)
 //!   -c FILE             debian/control path (default: debian/control)
 //!   -l FILE             debian/changelog path (default: debian/changelog)
+//!   -f FILE             debian/files upload list (default: debian/files)
 //!   --distribution DIST distribution override (default: changelog's)
 //!   --date DATE         RFC 2822 date override (default: changelog's)
 //!   -o, --output PATH   write here
@@ -33,6 +34,7 @@ fn usage() -> ! {
          \x20 -u DIR                upload files dir (default: ..)\n\
          \x20 -c FILE               control file (default: debian/control)\n\
          \x20 -l FILE               changelog file (default: debian/changelog)\n\
+         \x20 -f FILE               files list (default: debian/files)\n\
          \x20 --distribution DIST   distribution override\n\
          \x20 --date DATE           RFC 2822 date override\n\
          \x20 -o, --output PATH     output file\n\
@@ -102,6 +104,11 @@ fn main() -> ExitCode {
         } else if a == "--control" {
             i += 1;
             input.control = PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage()));
+        } else if a == "--files-list" {
+            i += 1;
+            input.files_list = PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage()));
+        } else if let Some(v) = a.strip_prefix("--files-list=") {
+            input.files_list = PathBuf::from(v);
         } else if let Some(v) = a.strip_prefix("--deb=") {
             input.binary.push(PathBuf::from(v));
         } else if a == "--deb" {
@@ -144,6 +151,13 @@ fn main() -> ExitCode {
                 input.control = PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage()));
             } else {
                 input.control = PathBuf::from(v);
+            }
+        } else if let Some(v) = a.strip_prefix("-f") {
+            if a == "-f" {
+                i += 1;
+                input.files_list = PathBuf::from(args.get(i).cloned().unwrap_or_else(|| usage()));
+            } else {
+                input.files_list = PathBuf::from(v);
             }
         } else if let Some(v) = a.strip_prefix("-l") {
             if a == "-l" {

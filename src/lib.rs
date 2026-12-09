@@ -364,6 +364,8 @@ pub struct ChangesInput {
     pub binary: Vec<PathBuf>,  // explicit .deb paths; empty = scan dir
     pub build_type: BuildType, // --build filter
     pub include_source: bool,  // -g/-G style: add source artifacts
+    /// debian/files (-f): authoritative upload list `name section priority`.
+    pub files_list: PathBuf,
 }
 
 impl Default for ChangesInput {
@@ -378,6 +380,7 @@ impl Default for ChangesInput {
             binary: Vec::new(),
             build_type: BuildType::Full,
             include_source: false,
+            files_list: PathBuf::from("debian/files"),
         }
     }
 }
@@ -432,80 +435,40 @@ fn is_source_artifact(name: &str, pkg: &str) -> bool {
         && (name.ends_with(".dsc") || name.contains(".orig.tar.") || name.contains("-debian.tar."))
 }
 
-/// Generate the `.changes` document text.
-pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
-    // Parse changelog first — source artifact names need the package name.
-    let cl_text = fs::read_to_string(&input.changelog)
-        .map_err(|e| format!("{}: {}", input.changelog.display(), e))?;
-    let head = parse_changelog_head(&cl_text)?;
+/// One line of debian/files: `<name> <section> <priority>`.
+#[derive(Debug)]
+struct FilesEntry {
+    name: String,
+    section: String,
+    priority: String,
+}
 
-    // Locate .debs.
-    let deb_paths: Vec<PathBuf> = if input.binary.is_empty() {
-        let mut v: Vec<PathBuf> = fs::read_dir(&input.source_dir)
-            .map_err(|e| format!("{}: {}", input.source_dir.display(), e))?
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().map(|x| x == "deb").unwrap_or(false))
-            .collect();
-        v.sort();
-        v
-    } else {
-        input.binary.clone()
+/// Parse debian/files — the authoritative upload list written by
+/// dh_builddeb/dpkg-genbuildinfo (`-f` overrides the path).
+fn read_files_list(path: &Path) -> Vec<FilesEntry> {
+    let Ok(text) = fs::read_to_string(path) else {
+        return Vec::new();
     };
+    text.lines()
+        .filter(|l| !l.trim().is_empty() && !l.starts_with('#'))
+        .filter_map(|l| {
+            let mut it = l.split_whitespace();
+            let name = it.next()?.to_string();
+            let section = it.next().unwrap_or("").to_string();
+            let priority = it.next().unwrap_or("").to_string();
+            Some(FilesEntry {
+                name,
+                section,
+                priority,
+            })
+        })
+        .collect()
+}
 
-    // Inspect + filter debs by --build type.
-    struct Bin {
-        path: PathBuf,
-        info: DebInfo,
-    }
-    let mut bins = Vec::new();
-    for p in &deb_paths {
-        let info = inspect_deb(p)?;
-        if input.build_type.wants_deb(&info.architecture) {
-            bins.push(Bin {
-                path: p.clone(),
-                info,
-            });
-        }
-    }
-    // Sanity: versions should match changelog.
-    for b in &bins {
-        if !head.version.is_empty() && b.info.version != head.version {
-            return Err(format!(
-                "{}: version {} != changelog {}",
-                b.path.display(),
-                b.info.version,
-                head.version
-            ));
-        }
-    }
-
-    // Source artifacts: scan -u dir for <pkg>_*.dsc/.orig.tar.*/-debian.tar.*
-    // on source-carrying builds (full/source, or -g/-G via include_source).
-    let want_src = input.build_type.wants_source() || input.include_source;
-    let mut src_paths: Vec<PathBuf> = Vec::new();
-    if want_src {
-        if let Ok(rd) = fs::read_dir(&input.source_dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if !p.is_file() {
-                    continue;
-                }
-                if let Some(n) = p.file_name().map(|s| s.to_string_lossy().to_string()) {
-                    if is_source_artifact(&n, &head.package) {
-                        src_paths.push(p);
-                    }
-                }
-            }
-        }
-        src_paths.sort();
-    }
-    if bins.is_empty() && src_paths.is_empty() {
-        return Err("no .deb files found".into());
-    }
-
-    // Section/Priority for source files come from the source stanza of
-    // debian/control — Files: requires them for every file (deb-changes(5)).
-    let (src_section, src_priority) = fs::read_to_string(&input.control)
+/// Section/Priority for auto-added source files: the source stanza of
+/// debian/control (deb-changes(5) Files: requires them per file).
+fn control_source_sec_prio(control: &Path) -> (String, String) {
+    fs::read_to_string(control)
         .ok()
         .map(|t| {
             // First stanza of a deb822 control file is the source stanza.
@@ -518,54 +481,270 @@ pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
                 get(&st, "Priority").unwrap_or("optional").to_string(),
             )
         })
-        .unwrap_or_else(|| ("misc".to_string(), "optional".to_string()));
+        .unwrap_or_else(|| ("misc".to_string(), "optional".to_string()))
+}
 
-    // Unified upload file list (debs + source artifacts), sorted by name —
-    // Files:/Checksums-* fields list every file in the upload.
-    let mut files: Vec<UploadFile> = Vec::new();
-    for b in &bins {
-        let (size, md5, sha1, sha256) = checksums_of(&b.path)?;
-        files.push(UploadFile {
-            file: b
-                .path
+/// Scan -u dir for this package's source artifacts. When a `.dsc` is
+/// present its `Files:` field is authoritative (it lists exactly the
+/// upstream/debian tarballs); otherwise fall back to name patterns —
+/// native packages ship `<pkg>_<ver>.tar.<ext>` with no .orig/.debian
+/// infix.
+fn scan_source_artifacts(dir: &Path, pkg: &str) -> Vec<(String, PathBuf)> {
+    // Prefer the .dsc's own file list.
+    if let Ok(rd) = fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let is_dsc = p
                 .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            size,
-            md5,
-            sha1,
-            sha256,
-            section: if b.info.section.is_empty() {
-                "unknown".into()
-            } else {
-                b.info.section.clone()
-            },
-            priority: if b.info.priority.is_empty() {
-                "optional".into()
-            } else {
-                b.info.priority.clone()
-            },
-        });
+                .map(|n| {
+                    let n = n.to_string_lossy();
+                    n.starts_with(&format!("{}_", pkg)) && n.ends_with(".dsc")
+                })
+                .unwrap_or(false);
+            if !is_dsc || !p.is_file() {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&p) {
+                // Files: multiline field — last token of each line is the
+                // filename (md5 size filename).
+                let mut names = Vec::new();
+                let mut in_files = false;
+                for line in text.lines() {
+                    if line.starts_with("Files:") {
+                        in_files = true;
+                        continue;
+                    }
+                    if in_files {
+                        if line.starts_with(' ') || line.starts_with('\t') {
+                            if let Some(n) = line.split_whitespace().last() {
+                                names.push(n.to_string());
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if !names.is_empty() {
+                    let dsc_name = p
+                        .file_name()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let mut out: Vec<(String, PathBuf)> = names
+                        .iter()
+                        .map(|n| (n.clone(), dir.join(n)))
+                        .chain(std::iter::once((dsc_name, p.clone())))
+                        .filter(|(_, p)| p.is_file())
+                        .collect();
+                    out.sort();
+                    out.dedup_by(|a, b| a.0 == b.0);
+                    return out;
+                }
+            }
+        }
     }
-    for p in &src_paths {
-        let (size, md5, sha1, sha256) = checksums_of(p)?;
-        files.push(UploadFile {
-            file: p
+    // Fallback: name-pattern scan.
+    let mut v: Vec<PathBuf> = fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_file())
+                .filter(|p| {
+                    p.file_name()
+                        .map(|n| {
+                            let n = n.to_string_lossy();
+                            n.starts_with(&format!("{}_", pkg))
+                                && (n.ends_with(".dsc")
+                                    || n.contains(".orig.tar.")
+                                    || n.contains("-debian.tar.")
+                                    || n.contains(".tar."))
+                        })
+                        .unwrap_or(false)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    v.sort();
+    v.into_iter()
+        .map(|p| {
+            let n = p
                 .file_name()
                 .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            size,
-            md5,
-            sha1,
-            sha256,
-            section: src_section.clone(),
-            priority: src_priority.clone(),
-        });
+                .unwrap_or_default();
+            (n, p)
+        })
+        .collect()
+}
+
+/// Build an UploadFile for `path`, displayed under `display` name with
+/// the given section/priority.
+fn upload_file(
+    path: &Path,
+    display: &str,
+    section: &str,
+    priority: &str,
+) -> Result<UploadFile, String> {
+    let (size, md5, sha1, sha256) = checksums_of(path)?;
+    Ok(UploadFile {
+        file: display.to_string(),
+        size,
+        md5,
+        sha1,
+        sha256,
+        section: section.to_string(),
+        priority: priority.to_string(),
+    })
+}
+
+/// Generate the `.changes` document text.
+pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
+    // Parse changelog first — source artifact names need the package name.
+    let cl_text = fs::read_to_string(&input.changelog)
+        .map_err(|e| format!("{}: {}", input.changelog.display(), e))?;
+    let head = parse_changelog_head(&cl_text)?;
+
+    // ---- collect the upload set ----
+    // debian/files (-f) is the authoritative list when present
+    // (dh_builddeb/dpkg-genbuildinfo write it); otherwise scan -u dir.
+    let want_src = input.build_type.wants_source() || input.include_source;
+    let want_bin = input.build_type != BuildType::Source;
+
+    struct Bin {
+        path: PathBuf,
+        info: DebInfo,
+        list_sec: String,
+        list_prio: String,
+    }
+    let mut bins: Vec<Bin> = Vec::new();
+    let mut files: Vec<UploadFile> = Vec::new();
+    let mut src_count = 0usize;
+
+    let listed = read_files_list(&input.files_list);
+    if !listed.is_empty() {
+        let mut listed_names = std::collections::BTreeSet::new();
+        for e in &listed {
+            listed_names.insert(e.name.clone());
+            let p = input.source_dir.join(&e.name);
+            if e.name.ends_with(".deb") {
+                if !want_bin {
+                    continue;
+                }
+                let info = inspect_deb(&p)
+                    .map_err(|err| format!("cannot fstat file {}: {}", p.display(), err))?;
+                if !input.build_type.wants_deb(&info.architecture) {
+                    continue;
+                }
+                if !head.version.is_empty() && info.version != head.version {
+                    return Err(format!(
+                        "{}: version {} != changelog {}",
+                        e.name, info.version, head.version
+                    ));
+                }
+                bins.push(Bin {
+                    path: p,
+                    info,
+                    list_sec: e.section.clone(),
+                    list_prio: e.priority.clone(),
+                });
+            } else {
+                let is_src = is_source_artifact(&e.name, &head.package);
+                if is_src && !want_src {
+                    continue;
+                }
+                if e.name.ends_with(".buildinfo") && !want_bin {
+                    continue;
+                }
+                if is_src {
+                    src_count += 1;
+                }
+                files.push(upload_file(&p, &e.name, &e.section, &e.priority)?);
+            }
+        }
+        // Source artifacts never appear in debian/files — genchanges adds
+        // them itself on source-carrying builds.
+        if want_src {
+            let (sec, prio) = control_source_sec_prio(&input.control);
+            for (n, p) in scan_source_artifacts(&input.source_dir, &head.package) {
+                if listed_names.contains(&n) {
+                    continue;
+                }
+                files.push(upload_file(&p, &n, &sec, &prio)?);
+                src_count += 1;
+            }
+        }
+    } else {
+        // No debian/files — scan -u dir for .deb + source artifacts.
+        let deb_paths: Vec<PathBuf> = if input.binary.is_empty() {
+            let mut v: Vec<PathBuf> = fs::read_dir(&input.source_dir)
+                .map_err(|e| format!("{}: {}", input.source_dir.display(), e))?
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| p.extension().map(|x| x == "deb").unwrap_or(false))
+                .collect();
+            v.sort();
+            v
+        } else {
+            input.binary.clone()
+        };
+        for p in &deb_paths {
+            let info = inspect_deb(p)?;
+            if input.build_type.wants_deb(&info.architecture) {
+                bins.push(Bin {
+                    path: p.clone(),
+                    info,
+                    list_sec: String::new(),
+                    list_prio: String::new(),
+                });
+            }
+        }
+        for b in &bins {
+            if !head.version.is_empty() && b.info.version != head.version {
+                return Err(format!(
+                    "{}: version {} != changelog {}",
+                    b.path.display(),
+                    b.info.version,
+                    head.version
+                ));
+            }
+        }
+        if want_src {
+            let (sec, prio) = control_source_sec_prio(&input.control);
+            for (n, p) in scan_source_artifacts(&input.source_dir, &head.package) {
+                files.push(upload_file(&p, &n, &sec, &prio)?);
+                src_count += 1;
+            }
+        }
+    }
+
+    // .deb entries become UploadFiles — files-list section/priority wins,
+    // then the deb's own control fields.
+    for b in &bins {
+        let section = if !b.list_sec.is_empty() {
+            b.list_sec.clone()
+        } else if b.info.section.is_empty() {
+            "unknown".into()
+        } else {
+            b.info.section.clone()
+        };
+        let priority = if !b.list_prio.is_empty() {
+            b.list_prio.clone()
+        } else if b.info.priority.is_empty() {
+            "optional".into()
+        } else {
+            b.info.priority.clone()
+        };
+        let n = b
+            .path
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_default();
+        files.push(upload_file(&b.path, &n, &section, &priority)?);
     }
     files.sort_by(|a, b| a.file.cmp(&b.file));
 
+    if bins.is_empty() && files.is_empty() {
+        return Err("no .deb files found".into());
+    }
+    let has_source = src_count > 0;
     let bin_names: Vec<&str> = bins.iter().map(|b| b.info.package.as_str()).collect();
-    let has_source = !src_paths.is_empty();
     let mut arches: Vec<&str> = bins.iter().map(|b| b.info.architecture.as_str()).collect();
     arches.sort();
     arches.dedup();
