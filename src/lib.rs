@@ -771,9 +771,10 @@ pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
     if !bins.is_empty() {
         out.push_str(&format!("Binary: {}\n", bin_names.join(" ")));
     }
-    // Architecture: unique deb arches + "source" when source files upload.
+    // Architecture: "source" first (real dpkg-genchanges ordering),
+    // then unique deb arches.
     if has_source {
-        arches.push("source");
+        arches.insert(0, "source");
     }
     if !arches.is_empty() {
         out.push_str(&format!("Architecture: {}\n", arches.join(" ")));
