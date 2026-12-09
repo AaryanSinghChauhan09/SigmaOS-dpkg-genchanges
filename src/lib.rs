@@ -1,0 +1,587 @@
+#![forbid(unsafe_code)]
+//! SigmaOS-dpkg-genchanges: `dpkg-genchanges`-compatible `.changes`
+//! file generator. Scans `.deb` files, extracts control metadata,
+//! computes checksums, and emits a Debian `.changes` deb822 document.
+
+use flate2::read::GzDecoder;
+use md5::{Digest, Md5};
+use sha1::Sha1;
+use sha2::Sha256;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+// ---------- ar archive ----------
+
+struct ArMember<'a> {
+    name: String,
+    data: &'a [u8],
+}
+
+fn ar_members(data: &[u8]) -> Result<Vec<ArMember<'_>>, String> {
+    if data.len() < 8 || &data[..8] != b"!<arch>\n" {
+        return Err("not an ar archive".into());
+    }
+    let mut out = Vec::new();
+    let mut off = 8usize;
+    while off + 60 <= data.len() {
+        let hdr = &data[off..off + 60];
+        let name_raw = std::str::from_utf8(&hdr[0..16])
+            .map_err(|_| "ar: bad name".to_string())?
+            .trim()
+            .to_string();
+        let size: usize = std::str::from_utf8(&hdr[48..58])
+            .map_err(|_| "ar: bad size".to_string())?
+            .trim()
+            .parse()
+            .map_err(|_| "ar: bad size".to_string())?;
+        let body_start = off + 60;
+        if body_start + size > data.len() {
+            return Err("ar: truncated member".into());
+        }
+        // Extended name table `//` and symbol table `/` skipped.
+        let name = if name_raw == "//" || name_raw == "/" || name_raw.starts_with('/') {
+            String::new()
+        } else {
+            name_raw.trim_end_matches('/').to_string()
+        };
+        out.push(ArMember {
+            name,
+            data: &data[body_start..body_start + size],
+        });
+        off = body_start + size + (size & 1); // members 2-byte aligned
+    }
+    Ok(out)
+}
+
+// ---------- tar (ustar subset) ----------
+
+fn tar_files(data: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + 512 <= data.len() {
+        let hdr = &data[off..off + 512];
+        if hdr.iter().all(|b| *b == 0) {
+            break;
+        }
+        let name = cstr(&hdr[0..100]);
+        let size = parse_octal(&hdr[124..136])? as usize;
+        let typeflag = hdr[156];
+        let prefix = cstr(&hdr[345..500]);
+        let full = if prefix.is_empty() {
+            name
+        } else {
+            format!("{}/{}", prefix, name)
+        };
+        let body_start = off + 512;
+        let body_end = body_start + size;
+        if body_end > data.len() {
+            return Err("tar: truncated file".into());
+        }
+        if typeflag == b'0' || typeflag == 0 || typeflag == b'\0' {
+            out.push((full, data[body_start..body_end].to_vec()));
+        }
+        off = body_start + size + ((512 - (size % 512)) % 512);
+    }
+    Ok(out)
+}
+
+fn cstr(b: &[u8]) -> String {
+    let end = b.iter().position(|c| *c == 0).unwrap_or(b.len());
+    String::from_utf8_lossy(&b[..end]).to_string()
+}
+
+fn parse_octal(b: &[u8]) -> Result<u64, String> {
+    let s = cstr(b).trim().to_string();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s.trim_start_matches('0').max("0"), 8)
+        .or_else(|_| u64::from_str_radix(&s, 8))
+        .map_err(|_| "tar: bad octal".to_string())
+}
+
+// ---------- decompression ----------
+
+fn decompress(name: &str, data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    match name {
+        n if n.ends_with(".gz") => {
+            GzDecoder::new(data)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("gzip: {}", e))?;
+        }
+        n if n.ends_with(".zst") => {
+            out = zstd::stream::decode_all(data).map_err(|e| format!("zstd: {}", e))?;
+        }
+        n if n.ends_with(".xz") => {
+            xz2::read::XzDecoder::new(data)
+                .read_to_end(&mut out)
+                .map_err(|e| format!("xz: {}", e))?;
+        }
+        _ => out = data.to_vec(),
+    }
+    Ok(out)
+}
+
+// ---------- deb822 ----------
+
+fn parse_deb822(text: &str) -> Vec<(String, String)> {
+    let mut fields: Vec<(String, String)> = Vec::new();
+    let mut last: Option<usize> = None;
+    for line in text.lines() {
+        if line.trim().is_empty() {
+            break; // first stanza only
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(i) = last {
+                fields[i].1.push('\n');
+                // strip exactly one leading whitespace — the deb822
+                // continuation marker — preserving any deeper
+                // indentation (matters for Description extended text)
+                let cont = line
+                    .strip_prefix(' ')
+                    .or_else(|| line.strip_prefix('\t'))
+                    .unwrap_or(line);
+                fields[i].1.push_str(cont);
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            fields.push((k.trim().to_string(), v.trim().to_string()));
+            last = Some(fields.len() - 1);
+        }
+    }
+    fields
+}
+
+fn get<'a>(fields: &'a [(String, String)], key: &str) -> Option<&'a str> {
+    fields
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.as_str())
+}
+
+// ---------- .deb inspection ----------
+
+#[derive(Debug, Clone, Default)]
+pub struct DebInfo {
+    pub package: String,
+    pub version: String,
+    pub architecture: String,
+    pub section: String,
+    pub priority: String,
+    pub installed_size: u64,
+    pub depends: String,
+    pub description: String,
+}
+
+/// Extract control metadata from a `.deb` file.
+pub fn inspect_deb(path: &Path) -> Result<DebInfo, String> {
+    let data = fs::read(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    let members = ar_members(&data)?;
+    let control = members
+        .iter()
+        .find(|m| m.name.starts_with("control.tar"))
+        .ok_or("no control.tar member")?;
+    let tar = decompress(&control.name, control.data)?;
+    let files = tar_files(&tar)?;
+    let control_file = files
+        .iter()
+        .find(|(n, _)| n == "control" || n.ends_with("/control"))
+        .map(|(_, d)| d.clone())
+        .ok_or("control.tar has no ./control")?;
+    let text = String::from_utf8_lossy(&control_file);
+    let fields = parse_deb822(&text);
+    let description = get(&fields, "Description").unwrap_or("").to_string();
+    Ok(DebInfo {
+        package: get(&fields, "Package").unwrap_or("").to_string(),
+        version: get(&fields, "Version").unwrap_or("").to_string(),
+        architecture: get(&fields, "Architecture").unwrap_or("").to_string(),
+        section: get(&fields, "Section").unwrap_or("").to_string(),
+        priority: get(&fields, "Priority").unwrap_or("").to_string(),
+        installed_size: get(&fields, "Installed-Size")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
+        depends: get(&fields, "Depends").unwrap_or("").to_string(),
+        description,
+    })
+}
+
+// ---------- changelog (first entry) ----------
+
+#[derive(Debug, Clone, Default)]
+pub struct ChangelogHead {
+    pub package: String,
+    pub version: String,
+    pub distribution: String,
+    pub urgency: String,
+    pub maintainer: String,
+    pub date: String,
+    pub changes: Vec<String>,
+    /// Raw lines of the first changelog entry (header through trailer),
+    /// for the `Changes:` field of a `.changes` file.
+    pub entry_lines: Vec<String>,
+}
+
+/// Parse just the first entry of debian/changelog.
+pub fn parse_changelog_head(text: &str) -> Result<ChangelogHead, String> {
+    let mut lines = text.lines();
+    // Skip comments/blanks.
+    let header = loop {
+        match lines.next() {
+            Some(l) if l.trim().is_empty() || l.starts_with('#') => continue,
+            Some(l) => break l.trim().to_string(),
+            None => return Err("empty changelog".into()),
+        }
+    };
+    // pkg (version) dist; urgency=x
+    let open = header.find('(').ok_or("bad changelog header")?;
+    let close = header[open..].find(')').ok_or("bad changelog header")? + open;
+    let package = header[..open].trim().to_string();
+    let version = header[open + 1..close].trim().to_string();
+    let rest = header[close + 1..].trim();
+    let (dist, fields) = match rest.split_once(';') {
+        Some((d, f)) => (d.trim().to_string(), f),
+        None => (rest.to_string(), ""),
+    };
+    let mut urgency = String::new();
+    for kv in fields.split(';') {
+        if let Some((k, v)) = kv.split_once('=') {
+            if k.trim() == "urgency" {
+                urgency = v.trim().to_string();
+            }
+        }
+    }
+    // Trailer line ` -- Name <email>  Date` and `* ` bullets.
+    let mut maintainer = String::new();
+    let mut date = String::new();
+    let mut changes = Vec::new();
+    let mut entry_lines = vec![header.clone()];
+    for line in lines {
+        let t = line.trim_end();
+        // Stop at next entry header (non-indented `pkg (`) — checked
+        // before recording so the boundary line stays out of the entry.
+        if !t.starts_with(' ')
+            && !t.starts_with('\t')
+            && !t.trim().is_empty()
+            && t.contains('(')
+            && !t.starts_with('*')
+            && !t.trim_start().starts_with("-- ")
+        {
+            break;
+        }
+        entry_lines.push(t.to_string());
+        if let Some(rest) = t.trim_start().strip_prefix("-- ") {
+            let parts: Vec<&str> = rest.splitn(2, "  ").collect();
+            maintainer = parts.first().unwrap_or(&"").trim().to_string();
+            date = parts.get(1).unwrap_or(&"").trim().to_string();
+            continue;
+        }
+        if let Some(b) = t.trim_start().strip_prefix("* ") {
+            changes.push(b.trim().to_string());
+        }
+    }
+    Ok(ChangelogHead {
+        package,
+        version,
+        distribution: dist,
+        urgency,
+        maintainer,
+        date,
+        changes,
+        entry_lines,
+    })
+}
+
+// ---------- .changes generation ----------
+
+#[derive(Debug)]
+pub struct ChangesInput {
+    pub source_dir: PathBuf,  // dir containing .deb files
+    pub changelog: PathBuf,   // debian/changelog
+    pub distribution: String, // overrides changelog dist if non-empty
+    pub date: String,         // RFC 2822 date; empty = now-ish placeholder
+    pub arch_all: String,     // e.g. "amd64" for Architecture: line? real tool lists all arches
+    pub binary: Vec<PathBuf>, // explicit .deb paths; empty = scan dir
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    let mut h = Md5::new();
+    h.update(data);
+    hex(&h.finalize())
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut h = Sha256::new();
+    h.update(data);
+    hex(&h.finalize())
+}
+
+fn sha1_hex(data: &[u8]) -> String {
+    let mut h = Sha1::new();
+    h.update(data);
+    hex(&h.finalize())
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
+
+/// Generate the `.changes` document text.
+pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
+    // Locate .debs.
+    let deb_paths: Vec<PathBuf> = if input.binary.is_empty() {
+        let mut v: Vec<PathBuf> = fs::read_dir(&input.source_dir)
+            .map_err(|e| format!("{}: {}", input.source_dir.display(), e))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|x| x == "deb").unwrap_or(false))
+            .collect();
+        v.sort();
+        v
+    } else {
+        input.binary.clone()
+    };
+    if deb_paths.is_empty() {
+        return Err("no .deb files found".into());
+    }
+
+    // Parse changelog.
+    let cl_text = fs::read_to_string(&input.changelog)
+        .map_err(|e| format!("{}: {}", input.changelog.display(), e))?;
+    let head = parse_changelog_head(&cl_text)?;
+
+    // Inspect each deb.
+    struct Bin {
+        file: String,
+        info: DebInfo,
+        size: u64,
+        md5: String,
+        sha1: String,
+        sha256: String,
+    }
+    let mut bins = Vec::new();
+    for p in &deb_paths {
+        let info = inspect_deb(p)?;
+        let data = fs::read(p).map_err(|e| format!("{}: {}", p.display(), e))?;
+        bins.push(Bin {
+            file: p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            info,
+            size: data.len() as u64,
+            md5: md5_hex(&data),
+            sha1: sha1_hex(&data),
+            sha256: sha256_hex(&data),
+        });
+    }
+    // Sanity: versions should match changelog.
+    for b in &bins {
+        if !head.version.is_empty() && b.info.version != head.version {
+            return Err(format!(
+                "{}: version {} != changelog {}",
+                b.file, b.info.version, head.version
+            ));
+        }
+    }
+
+    let dist = if input.distribution.is_empty() {
+        head.distribution.clone()
+    } else {
+        input.distribution.clone()
+    };
+    let date = if input.date.is_empty() {
+        head.date.clone()
+    } else {
+        input.date.clone()
+    };
+
+    let mut out = String::new();
+    out.push_str("Format: 1.8\n");
+    if !date.is_empty() {
+        out.push_str(&format!("Date: {}\n", date));
+    }
+    out.push_str(&format!("Source: {}\n", head.package));
+    let bin_names: Vec<&str> = bins.iter().map(|b| b.info.package.as_str()).collect();
+    out.push_str(&format!("Binary: {}\n", bin_names.join(" ")));
+    // Architecture: list unique arches.
+    let mut arches: Vec<&str> = bins.iter().map(|b| b.info.architecture.as_str()).collect();
+    arches.sort();
+    arches.dedup();
+    out.push_str(&format!("Architecture: {}\n", arches.join(" ")));
+    out.push_str(&format!("Version: {}\n", head.version));
+    if !dist.is_empty() {
+        out.push_str(&format!("Distribution: {}\n", dist));
+    }
+    if !head.urgency.is_empty() {
+        out.push_str(&format!("Urgency: {}\n", head.urgency));
+    }
+    if !head.maintainer.is_empty() {
+        out.push_str(&format!("Maintainer: {}\n", head.maintainer));
+    }
+    // Description: binary synopses + extended text.
+    out.push_str("Description:\n");
+    for b in &bins {
+        let synopsis = b.info.description.lines().next().unwrap_or("");
+        out.push_str(&format!(" {} - {}\n", b.info.package, synopsis));
+    }
+    // Extended description from first binary.
+    let first_desc = bins
+        .first()
+        .map(|b| b.info.description.clone())
+        .unwrap_or_default();
+    let mut desc_lines = first_desc.lines();
+    desc_lines.next(); // skip synopsis
+    let body: Vec<&str> = desc_lines.collect();
+    if body.iter().any(|l| !l.trim().is_empty()) {
+        out.push_str(" .\n");
+        for l in body {
+            if l.trim().is_empty() {
+                out.push_str(" .\n");
+            } else {
+                // continuation line: one marker space + content
+                out.push(' ');
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+    }
+    // Changes: the first changelog entry verbatim — multiline field,
+    // blank lines become ".", every line indented one space (deb-changes(5))
+    out.push_str("Changes:\n");
+    for l in &head.entry_lines {
+        if l.trim().is_empty() {
+            out.push_str(" .\n");
+        } else {
+            out.push(' ');
+            out.push_str(l.trim_end());
+            out.push('\n');
+        }
+    }
+    // Files: md5sum size section priority filename (required);
+    // section/priority default to unknown/optional per deb-changes(5)
+    out.push_str("Files:\n");
+    for b in &bins {
+        let section = if b.info.section.is_empty() {
+            "unknown"
+        } else {
+            &b.info.section
+        };
+        let priority = if b.info.priority.is_empty() {
+            "optional"
+        } else {
+            &b.info.priority
+        };
+        out.push_str(&format!(
+            " {} {} {} {} {}\n",
+            b.md5, b.size, section, priority, b.file
+        ));
+    }
+    // Checksums-Sha1 / Checksums-Sha256: checksum size filename
+    out.push_str("Checksums-Sha1:\n");
+    for b in &bins {
+        out.push_str(&format!(" {} {} {}\n", b.sha1, b.size, b.file));
+    }
+    out.push_str("Checksums-Sha256:\n");
+    for b in &bins {
+        out.push_str(&format!(" {} {} {}\n", b.sha256, b.size, b.file));
+    }
+    Ok(out)
+}
+
+/// Convenience for tests/callers that already have paths.
+pub fn genchanges_simple(debs: &[PathBuf], changelog: &Path) -> Result<String, String> {
+    genchanges(&ChangesInput {
+        source_dir: PathBuf::new(),
+        changelog: changelog.to_path_buf(),
+        distribution: String::new(),
+        date: String::new(),
+        arch_all: String::new(),
+        binary: debs.to_vec(),
+    })
+}
+
+/// Parse key headers from a .changes file (round-trip check helper).
+pub fn changes_headers(text: &str) -> BTreeMap<String, String> {
+    let mut m = BTreeMap::new();
+    for line in text.lines() {
+        if let Some((k, v)) = line.split_once(": ") {
+            if !k.starts_with(' ') {
+                m.insert(k.to_string(), v.to_string());
+            }
+        }
+        if line.starts_with("Checksums-Sha256:") || line.starts_with("Changes:") {
+            break;
+        }
+    }
+    m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arrange_changelog_act_parse_assert_head() {
+        let t = "hello (1.0-1) unstable; urgency=medium\n\n  * initial release\n\n -- Jane <j@x>  Mon, 01 Jan 2024 00:00:00 +0000\n";
+        let h = parse_changelog_head(t).unwrap();
+        assert_eq!(h.package, "hello");
+        assert_eq!(h.version, "1.0-1");
+        assert_eq!(h.distribution, "unstable");
+        assert_eq!(h.urgency, "medium");
+        assert_eq!(h.maintainer, "Jane <j@x>");
+        assert_eq!(h.changes, vec!["initial release"]);
+    }
+
+    #[test]
+    fn arrange_changes_act_gen_assert_headers() {
+        // Build a real .deb using system dpkg-deb if available, else skip.
+        let dir = std::env::temp_dir().join(format!("gc-{}", std::process::id()));
+        let deb_dir = dir.join("pkg");
+        let ctrl = deb_dir.join("DEBIAN");
+        fs::create_dir_all(&ctrl).unwrap();
+        fs::write(
+            ctrl.join("control"),
+            "Package: hello\nVersion: 1.0-1\nArchitecture: amd64\nSection: utils\nPriority: optional\nInstalled-Size: 10\nDepends: libc6 (>= 2.34)\nDescription: hello world\n A test package.\n More detail.\n",
+        )
+        .unwrap();
+        fs::write(deb_dir.join("hello"), b"#!/bin/sh\necho hi\n").unwrap();
+        let deb = dir.join("hello_1.0-1_amd64.deb");
+        let st = std::process::Command::new("dpkg-deb")
+            .arg("-b")
+            .arg(&deb_dir)
+            .arg(&deb)
+            .status();
+        if !matches!(st, Ok(s) if s.success()) {
+            let _ = fs::remove_dir_all(&dir);
+            return; // no dpkg-deb on host — skip gracefully
+        }
+        let cl = dir.join("changelog");
+        fs::write(
+            &cl,
+            "hello (1.0-1) unstable; urgency=medium\n\n  * initial release\n\n -- Jane <j@x>  Mon, 01 Jan 2024 00:00:00 +0000\n",
+        )
+        .unwrap();
+        let out = genchanges_simple(&[deb], &cl).unwrap();
+        assert!(out.contains("Format: 1.8"));
+        assert!(out.contains("Source: hello"));
+        assert!(out.contains("Binary: hello"));
+        assert!(out.contains("Version: 1.0-1"));
+        assert!(out.contains("Urgency: medium"));
+        assert!(out.contains("Checksums-Sha256:"));
+        assert!(out.contains("hello_1.0-1_amd64.deb"));
+        assert!(out.contains("Maintainer: Jane <j@x>"));
+        let h = changes_headers(&out);
+        assert_eq!(h.get("Source").map(String::as_str), Some("hello"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn arrange_deb822_act_parse_assert_fields() {
+        let f = parse_deb822("Package: x\nVersion: 1:2.0-1\nDepends: a,\n b\n");
+        assert_eq!(get(&f, "Depends"), Some("a,\nb"));
+        assert_eq!(get(&f, "Version"), Some("1:2.0-1"));
+    }
+}

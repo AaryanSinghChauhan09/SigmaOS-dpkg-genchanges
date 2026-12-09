@@ -1,0 +1,22 @@
+[package]
+name = "sigmaos-dpkg-genchanges"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "dpkg-genchanges-compatible .changes file generator"
+
+[lib]
+name = "sigmaos_dpkg_genchanges"
+path = "src/lib.rs"
+
+[[bin]]
+name = "dpkg-genchanges"
+path = "src/main.rs"
+
+[dependencies]
+flate2 = "1"
+md-5 = "0.10"
+sha1 = "0.10"
+sha2 = "0.10"
+xz2 = "0.1"
+zstd = "0.13"

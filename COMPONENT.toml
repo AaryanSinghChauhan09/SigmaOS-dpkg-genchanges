@@ -1,0 +1,16 @@
+[component]
+name = "SigmaOS-dpkg-genchanges"
+tier = 2
+stability = "beta"
+language = "rust"
+description = "dpkg-genchanges-compatible .changes file generator"
+upstream = []
+
+[contract]
+provides = ["dpkg-genchanges", "sigmaos-dpkg-genchanges"]
+depends_on = []
+
+[maturity]
+status = "Implemented"
+test_evidence = "cargo test"
+next_milestone = "--diffghz, signed changes, architecture mapping"
