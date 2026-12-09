@@ -297,14 +297,89 @@ pub fn parse_changelog_head(text: &str) -> Result<ChangelogHead, String> {
 
 // ---------- .changes generation ----------
 
+/// dpkg-genchanges `--build` type (deb-changes(5) / dpkg-genchanges(1)).
+/// Controls which binary packages are included; `include_source`
+/// separately controls whether source artifacts (.dsc/.orig.tar.*/
+/// -debian.tar.*) are checksummed into the upload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum BuildType {
+    /// Source + all binary packages (dpkg-buildpackage default).
+    #[default]
+    Full,
+    /// Source artifacts only (-S).
+    Source,
+    /// All binary packages, no source (-b).
+    Binary,
+    /// Architecture-specific binaries only (-B).
+    Any,
+    /// Architecture-independent binaries only (-A).
+    All,
+}
+
+impl BuildType {
+    /// debs eligible under this build type.
+    fn wants_deb(self, arch: &str) -> bool {
+        match self {
+            Self::Full | Self::Binary => true,
+            Self::Source => false,
+            Self::Any => arch != "all",
+            Self::All => arch == "all",
+        }
+    }
+    /// Whether source artifacts belong in this .changes.
+    fn wants_source(self) -> bool {
+        matches!(self, Self::Full | Self::Source)
+    }
+    /// dpkg-genchanges CLI spelling.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Full => "full",
+            Self::Source => "source",
+            Self::Binary => "binary",
+            Self::Any => "any",
+            Self::All => "all",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "full" => Some(Self::Full),
+            "source" => Some(Self::Source),
+            "binary" => Some(Self::Binary),
+            "any" => Some(Self::Any),
+            "all" => Some(Self::All),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ChangesInput {
-    pub source_dir: PathBuf,  // dir containing .deb files
-    pub changelog: PathBuf,   // debian/changelog
-    pub distribution: String, // overrides changelog dist if non-empty
-    pub date: String,         // RFC 2822 date; empty = now-ish placeholder
-    pub arch_all: String,     // e.g. "amd64" for Architecture: line? real tool lists all arches
-    pub binary: Vec<PathBuf>, // explicit .deb paths; empty = scan dir
+    pub source_dir: PathBuf, // dir scanned for .deb/.dsc/.tar.* (-u dir)
+    pub changelog: PathBuf,  // debian/changelog (-l)
+    pub control: PathBuf,    // debian/control (-c); source stanza gives
+    // Section/Priority for source-file entries
+    pub distribution: String,  // overrides changelog dist if non-empty
+    pub date: String,          // RFC 2822 date; empty = changelog's
+    pub arch_all: String,      // reserved
+    pub binary: Vec<PathBuf>,  // explicit .deb paths; empty = scan dir
+    pub build_type: BuildType, // --build filter
+    pub include_source: bool,  // -g/-G style: add source artifacts
+}
+
+impl Default for ChangesInput {
+    fn default() -> Self {
+        Self {
+            source_dir: PathBuf::from("."),
+            changelog: PathBuf::from("debian/changelog"),
+            control: PathBuf::from("debian/control"),
+            distribution: String::new(),
+            date: String::new(),
+            arch_all: String::new(),
+            binary: Vec::new(),
+            build_type: BuildType::Full,
+            include_source: false,
+        }
+    }
 }
 
 fn md5_hex(data: &[u8]) -> String {
@@ -329,8 +404,41 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
 }
 
+/// One file listed in a .changes Files:/Checksums-* field.
+struct UploadFile {
+    file: String,
+    size: u64,
+    md5: String,
+    sha1: String,
+    sha256: String,
+    section: String,
+    priority: String,
+}
+
+fn checksums_of(path: &Path) -> Result<(u64, String, String, String), String> {
+    let data = fs::read(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    Ok((
+        data.len() as u64,
+        md5_hex(&data),
+        sha1_hex(&data),
+        sha256_hex(&data),
+    ))
+}
+
+/// Debian source artifacts belonging in a .changes upload:
+/// `<src>_<ver>.dsc`, `<src>_<ver>.orig.tar.*`, `<src>_<ver>-debian.tar.*`.
+fn is_source_artifact(name: &str, pkg: &str) -> bool {
+    name.starts_with(&format!("{}_", pkg))
+        && (name.ends_with(".dsc") || name.contains(".orig.tar.") || name.contains("-debian.tar."))
+}
+
 /// Generate the `.changes` document text.
 pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
+    // Parse changelog first — source artifact names need the package name.
+    let cl_text = fs::read_to_string(&input.changelog)
+        .map_err(|e| format!("{}: {}", input.changelog.display(), e))?;
+    let head = parse_changelog_head(&cl_text)?;
+
     // Locate .debs.
     let deb_paths: Vec<PathBuf> = if input.binary.is_empty() {
         let mut v: Vec<PathBuf> = fs::read_dir(&input.source_dir)
@@ -343,49 +451,124 @@ pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
     } else {
         input.binary.clone()
     };
-    if deb_paths.is_empty() {
-        return Err("no .deb files found".into());
-    }
 
-    // Parse changelog.
-    let cl_text = fs::read_to_string(&input.changelog)
-        .map_err(|e| format!("{}: {}", input.changelog.display(), e))?;
-    let head = parse_changelog_head(&cl_text)?;
-
-    // Inspect each deb.
+    // Inspect + filter debs by --build type.
     struct Bin {
-        file: String,
+        path: PathBuf,
         info: DebInfo,
-        size: u64,
-        md5: String,
-        sha1: String,
-        sha256: String,
     }
     let mut bins = Vec::new();
     for p in &deb_paths {
         let info = inspect_deb(p)?;
-        let data = fs::read(p).map_err(|e| format!("{}: {}", p.display(), e))?;
-        bins.push(Bin {
-            file: p
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_default(),
-            info,
-            size: data.len() as u64,
-            md5: md5_hex(&data),
-            sha1: sha1_hex(&data),
-            sha256: sha256_hex(&data),
-        });
+        if input.build_type.wants_deb(&info.architecture) {
+            bins.push(Bin {
+                path: p.clone(),
+                info,
+            });
+        }
     }
     // Sanity: versions should match changelog.
     for b in &bins {
         if !head.version.is_empty() && b.info.version != head.version {
             return Err(format!(
                 "{}: version {} != changelog {}",
-                b.file, b.info.version, head.version
+                b.path.display(),
+                b.info.version,
+                head.version
             ));
         }
     }
+
+    // Source artifacts: scan -u dir for <pkg>_*.dsc/.orig.tar.*/-debian.tar.*
+    // on source-carrying builds (full/source, or -g/-G via include_source).
+    let want_src = input.build_type.wants_source() || input.include_source;
+    let mut src_paths: Vec<PathBuf> = Vec::new();
+    if want_src {
+        if let Ok(rd) = fs::read_dir(&input.source_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if let Some(n) = p.file_name().map(|s| s.to_string_lossy().to_string()) {
+                    if is_source_artifact(&n, &head.package) {
+                        src_paths.push(p);
+                    }
+                }
+            }
+        }
+        src_paths.sort();
+    }
+    if bins.is_empty() && src_paths.is_empty() {
+        return Err("no .deb files found".into());
+    }
+
+    // Section/Priority for source files come from the source stanza of
+    // debian/control — Files: requires them for every file (deb-changes(5)).
+    let (src_section, src_priority) = fs::read_to_string(&input.control)
+        .ok()
+        .map(|t| {
+            // First stanza of a deb822 control file is the source stanza.
+            let first = t.split("\n\n").next().unwrap_or("");
+            parse_deb822(first)
+        })
+        .map(|st| {
+            (
+                get(&st, "Section").unwrap_or("misc").to_string(),
+                get(&st, "Priority").unwrap_or("optional").to_string(),
+            )
+        })
+        .unwrap_or_else(|| ("misc".to_string(), "optional".to_string()));
+
+    // Unified upload file list (debs + source artifacts), sorted by name —
+    // Files:/Checksums-* fields list every file in the upload.
+    let mut files: Vec<UploadFile> = Vec::new();
+    for b in &bins {
+        let (size, md5, sha1, sha256) = checksums_of(&b.path)?;
+        files.push(UploadFile {
+            file: b
+                .path
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            size,
+            md5,
+            sha1,
+            sha256,
+            section: if b.info.section.is_empty() {
+                "unknown".into()
+            } else {
+                b.info.section.clone()
+            },
+            priority: if b.info.priority.is_empty() {
+                "optional".into()
+            } else {
+                b.info.priority.clone()
+            },
+        });
+    }
+    for p in &src_paths {
+        let (size, md5, sha1, sha256) = checksums_of(p)?;
+        files.push(UploadFile {
+            file: p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            size,
+            md5,
+            sha1,
+            sha256,
+            section: src_section.clone(),
+            priority: src_priority.clone(),
+        });
+    }
+    files.sort_by(|a, b| a.file.cmp(&b.file));
+
+    let bin_names: Vec<&str> = bins.iter().map(|b| b.info.package.as_str()).collect();
+    let has_source = !src_paths.is_empty();
+    let mut arches: Vec<&str> = bins.iter().map(|b| b.info.architecture.as_str()).collect();
+    arches.sort();
+    arches.dedup();
 
     let dist = if input.distribution.is_empty() {
         head.distribution.clone()
@@ -404,13 +587,18 @@ pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
         out.push_str(&format!("Date: {}\n", date));
     }
     out.push_str(&format!("Source: {}\n", head.package));
-    let bin_names: Vec<&str> = bins.iter().map(|b| b.info.package.as_str()).collect();
-    out.push_str(&format!("Binary: {}\n", bin_names.join(" ")));
-    // Architecture: list unique arches.
-    let mut arches: Vec<&str> = bins.iter().map(|b| b.info.architecture.as_str()).collect();
-    arches.sort();
-    arches.dedup();
-    out.push_str(&format!("Architecture: {}\n", arches.join(" ")));
+    // Binary and Description are omitted for source-only uploads
+    // (deb-changes(5); dpkg >= 1.19.3).
+    if !bins.is_empty() {
+        out.push_str(&format!("Binary: {}\n", bin_names.join(" ")));
+    }
+    // Architecture: unique deb arches + "source" when source files upload.
+    if has_source {
+        arches.push("source");
+    }
+    if !arches.is_empty() {
+        out.push_str(&format!("Architecture: {}\n", arches.join(" ")));
+    }
     out.push_str(&format!("Version: {}\n", head.version));
     if !dist.is_empty() {
         out.push_str(&format!("Distribution: {}\n", dist));
@@ -421,31 +609,12 @@ pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
     if !head.maintainer.is_empty() {
         out.push_str(&format!("Maintainer: {}\n", head.maintainer));
     }
-    // Description: binary synopses + extended text.
-    out.push_str("Description:\n");
-    for b in &bins {
-        let synopsis = b.info.description.lines().next().unwrap_or("");
-        out.push_str(&format!(" {} - {}\n", b.info.package, synopsis));
-    }
-    // Extended description from first binary.
-    let first_desc = bins
-        .first()
-        .map(|b| b.info.description.clone())
-        .unwrap_or_default();
-    let mut desc_lines = first_desc.lines();
-    desc_lines.next(); // skip synopsis
-    let body: Vec<&str> = desc_lines.collect();
-    if body.iter().any(|l| !l.trim().is_empty()) {
-        out.push_str(" .\n");
-        for l in body {
-            if l.trim().is_empty() {
-                out.push_str(" .\n");
-            } else {
-                // continuation line: one marker space + content
-                out.push(' ');
-                out.push_str(l);
-                out.push('\n');
-            }
+    // Description: "name - summary" per binary (deb-changes(5)).
+    if !bins.is_empty() {
+        out.push_str("Description:\n");
+        for b in &bins {
+            let synopsis = b.info.description.lines().next().unwrap_or("");
+            out.push_str(&format!(" {} - {}\n", b.info.package, synopsis));
         }
     }
     // Changes: the first changelog entry verbatim — multiline field,
@@ -460,33 +629,22 @@ pub fn genchanges(input: &ChangesInput) -> Result<String, String> {
             out.push('\n');
         }
     }
-    // Files: md5sum size section priority filename (required);
-    // section/priority default to unknown/optional per deb-changes(5)
+    // Files: md5sum size section priority filename (required, all files).
     out.push_str("Files:\n");
-    for b in &bins {
-        let section = if b.info.section.is_empty() {
-            "unknown"
-        } else {
-            &b.info.section
-        };
-        let priority = if b.info.priority.is_empty() {
-            "optional"
-        } else {
-            &b.info.priority
-        };
+    for f in &files {
         out.push_str(&format!(
             " {} {} {} {} {}\n",
-            b.md5, b.size, section, priority, b.file
+            f.md5, f.size, f.section, f.priority, f.file
         ));
     }
     // Checksums-Sha1 / Checksums-Sha256: checksum size filename
     out.push_str("Checksums-Sha1:\n");
-    for b in &bins {
-        out.push_str(&format!(" {} {} {}\n", b.sha1, b.size, b.file));
+    for f in &files {
+        out.push_str(&format!(" {} {} {}\n", f.sha1, f.size, f.file));
     }
     out.push_str("Checksums-Sha256:\n");
-    for b in &bins {
-        out.push_str(&format!(" {} {} {}\n", b.sha256, b.size, b.file));
+    for f in &files {
+        out.push_str(&format!(" {} {} {}\n", f.sha256, f.size, f.file));
     }
     Ok(out)
 }
@@ -496,11 +654,55 @@ pub fn genchanges_simple(debs: &[PathBuf], changelog: &Path) -> Result<String, S
     genchanges(&ChangesInput {
         source_dir: PathBuf::new(),
         changelog: changelog.to_path_buf(),
-        distribution: String::new(),
-        date: String::new(),
-        arch_all: String::new(),
+        control: PathBuf::new(),
         binary: debs.to_vec(),
+        ..ChangesInput::default()
     })
+}
+
+/// Compute the default .changes filename per dpkg-genchanges(1):
+/// `<src>_<ver>_source.changes` for source-only, `_all.changes` for
+/// arch-independent-only, `<src>_<ver>_<arch>.changes` otherwise.
+pub fn changes_filename(input: &ChangesInput) -> Result<String, String> {
+    let cl_text = fs::read_to_string(&input.changelog)
+        .map_err(|e| format!("{}: {}", input.changelog.display(), e))?;
+    let head = parse_changelog_head(&cl_text)?;
+    let arch = match input.build_type {
+        BuildType::Source => "source".to_string(),
+        BuildType::All => "all".to_string(),
+        _ => {
+            // First non-"all" arch among eligible debs; "all" when the
+            // upload is arch-independent only.
+            let deb_paths: Vec<PathBuf> = if input.binary.is_empty() {
+                let mut v: Vec<PathBuf> = fs::read_dir(&input.source_dir)
+                    .map_err(|e| format!("{}: {}", input.source_dir.display(), e))?
+                    .filter_map(|e| e.ok().map(|e| e.path()))
+                    .filter(|p| p.extension().map(|x| x == "deb").unwrap_or(false))
+                    .collect();
+                v.sort();
+                v
+            } else {
+                input.binary.clone()
+            };
+            let mut arches: Vec<String> = deb_paths
+                .iter()
+                .filter_map(|p| inspect_deb(p).ok())
+                .filter(|i| input.build_type.wants_deb(&i.architecture))
+                .map(|i| i.architecture)
+                .filter(|a| a != "all")
+                .collect();
+            arches.sort();
+            arches.dedup();
+            arches
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "all".to_string())
+        }
+    };
+    Ok(format!(
+        "{}_{}_{}.changes",
+        head.package, head.version, arch
+    ))
 }
 
 /// Parse key headers from a .changes file (round-trip check helper).
