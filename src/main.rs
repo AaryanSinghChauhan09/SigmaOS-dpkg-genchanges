@@ -24,9 +24,7 @@ use std::process::ExitCode;
 
 use sigmaos_dpkg_genchanges::{changes_filename, genchanges, BuildType, ChangesInput};
 
-fn usage() -> ! {
-    eprintln!(
-        "usage: dpkg-genchanges [options]\n\
+const USAGE: &str = "usage: dpkg-genchanges [options]\n\
          \n\
          options:\n\
          \x20 --build=TYPE          full|source|binary|any|all (default: full)\n\
@@ -39,15 +37,22 @@ fn usage() -> ! {
          \x20 --date DATE           RFC 2822 date override\n\
          \x20 -o, --output PATH     output file\n\
          \x20 -O[PATH]              output file, or stdout when bare\n\
-         \x20 --deb PATH            .deb to include (repeatable)"
-    );
+         \x20 --deb PATH            .deb to include (repeatable)";
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
     std::process::exit(2);
+}
+
+fn help() -> ! {
+    println!("{USAGE}");
+    std::process::exit(0);
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        usage();
+        help();
     }
     let mut input = ChangesInput {
         source_dir: PathBuf::from(".."),
