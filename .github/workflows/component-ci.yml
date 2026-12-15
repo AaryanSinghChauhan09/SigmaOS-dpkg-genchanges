@@ -45,6 +45,9 @@ jobs:
             target
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
 
+      - name: Install liblzma dev files
+        run: sudo apt-get update && sudo apt-get install -y liblzma-dev
+
       - name: Format check
         run: cargo fmt --check
 
