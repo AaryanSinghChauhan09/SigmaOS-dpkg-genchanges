@@ -26,3 +26,15 @@ This component declares its interface in `COMPONENT.toml`:
 ## License
 
 GPL-3.0-or-later — see [LICENSE](LICENSE).
+
+## Packaging
+
+`scripts/build-deb.sh` builds the binary with cargo and packs it as
+`sigmaos-dpkg-genchanges_<ver>_<arch>.deb` via `dpkg-deb` for the SigmaOS Debian overlay
+(`SigmaOS-pkgs-deb`, suite `trixie-sigmaos`). The binary
+installs as `/usr/bin/sigmaos-dpkg-genchanges` — never the upstream archive name — so
+it cannot collide with the corresponding Debian package.
+`tests/build-deb.sh` verifies the package. Flags: `--debug`,
+`--output=DIR`, `--version=VER` (default `0.1.0-1` from `Cargo.toml`).
+
+## See Also

@@ -12,5 +12,5 @@ depends_on = []
 
 [maturity]
 status = "Implemented"
-test_evidence = "cargo test"
+test_evidence = "cargo test; tests/build-deb.sh PASS"
 next_milestone = "--diffghz, signed changes, architecture mapping"
