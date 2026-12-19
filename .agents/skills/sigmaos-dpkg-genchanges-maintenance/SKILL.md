@@ -1,6 +1,6 @@
 ---
 name: sigmaos-dpkg-genchanges-maintenance
-description: Maintain SigmaOS-dpkg-genchanges (system): dpkg-genchanges-compatible .changes file generator
+description: "Maintain SigmaOS-dpkg-genchanges (system): dpkg-genchanges-compatible .changes file generator"
 ---
 
 # SigmaOS-dpkg-genchanges Maintenance & Parity Skill
