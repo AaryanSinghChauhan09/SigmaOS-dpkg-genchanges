@@ -8,16 +8,16 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg-genchanges
 - **Description:** dpkg-genchanges-compatible .changes file generator
-- **Implementation:** Rust crate — 2 source file(s), ~1197 LOC
+- **Implementation:** Rust — 3 source file(s), ~1388 LOC + 3 shell script(s), ~208 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** docs(wiki): Debian-track readiness pointer for agents (2026-12-20)
+- **Last commit:** docs(skill): fill maintenance status fields with verified parity state (2026-12-21)
 - **Working tree:** clean
 
 ## Connection status
 
 - **Origin:** https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-genchanges.git
-- **Unpushed commits:** 3
+- **Unpushed commits:** 0
 - **Registry:** declared in COMPONENTS.toml
 - **Interconnect:** `tools-sigmaos.sh` present
 - **Provides:** dpkg-genchanges, sigmaos-dpkg-genchanges
