@@ -5,7 +5,7 @@ dpkg-genchanges-compatible .changes file generator
 - **Category:** system
 - **Engine:** component
 - **Language:** rust
-- **Provides:** dpkg-genchanges, sigmaos-dpkg-genchanges
+- **Provides:** `dpkg-genchanges`, `sigmaos-dpkg-genchanges`
 
 Part of the SigmaOS multi-repository component ecosystem.
 

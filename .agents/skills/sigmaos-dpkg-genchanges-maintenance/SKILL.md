@@ -25,10 +25,10 @@ Use this skill whenever modifying `SigmaOS-dpkg-genchanges` code, tests, manifes
 
 ## 2. Current Status
 
-- **Working State:** Implemented — dpkg-genchanges CLI/library present; faithful-port audit pending
-- **Maturity:** Functional; pre-parity-audit
-- **Test Evidence:** 14 cargo tests; differential parity vs installed reference not yet run (tracked in wiki REMAINING_WORK.md P1 queue)
-- **Next Milestone:** Differential-verify against the installed reference tool, then port gaps (see wiki REMAINING_WORK.md)
+- **Working State:** Implemented — faithful port of dpkg-genchanges 1.22.6
+- **Maturity:** Beta — differential-verified vs installed reference
+- **Test Evidence:** 17 cargo tests + 75 differential scenarios byte-identical vs `dpkg-genchanges` 1.22.6 (build types, warnings, maintainer overrides, -D/-U/-V/-T/-F/-O, trailer detection, arch validation, $!-based die statuses, ENOTTY exit 25)
+- **Next Milestone:** Extend differential matrix (multi-arch, Build-Profiles edge cases); see wiki REMAINING_WORK.md P1 queue for remaining dpkg components
 - **CI Workflows:** .github/workflows/ci.yml
 - **Git State:** `main` @ bc18d05 clean, pushed
 

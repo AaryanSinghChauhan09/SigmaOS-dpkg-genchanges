@@ -15,7 +15,7 @@
 
 ## Contract
 
-- Provides:  dpkg-genchanges  sigmaos-dpkg-genchanges
+- Provides:  `dpkg-genchanges`, `sigmaos-dpkg-genchanges`
 - Depends on:  
 - Interconnect hook: `tools-sigmaos.sh`
 

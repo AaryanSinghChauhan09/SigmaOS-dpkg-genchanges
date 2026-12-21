@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- faithful port of dpkg-genchanges 1.22.6: full option dispatch, changelog parsing via sigmaos-dpkg-parsechangelog, substvars/vendor hooks, per-type field transfer, 75 differential scenarios byte-identical vs reference
+
 ### Added
 
 - ship changelog.Debian.gz in .deb payload (2026-12-20, `4713a29`)
