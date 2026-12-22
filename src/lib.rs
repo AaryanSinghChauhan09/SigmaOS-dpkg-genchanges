@@ -153,7 +153,7 @@ pub fn set_build_type_from_options(
 
 /// Ordered `(name, value)` pairs of one stanza; continuation lines
 /// join with `\n` after stripping one leading whitespace char.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct Fields {
     pub items: Vec<(String, String)>,
 }
@@ -755,6 +755,19 @@ fn changelog_parse(opts: &GenChangesOpts, range: &RangeOptions) -> Fields {
         }
     }
     fields
+}
+
+/// `changelog_parse()` invoked with no options — the
+/// dpkg-buildpackage usage: first entry of `debian/changelog`,
+/// format auto-detected, no compression, count=1.
+pub fn changelog_parse_head() -> Fields {
+    let opts = GenChangesOpts::default();
+    resolve_changelog_format(&opts);
+    let range = RangeOptions {
+        count: Some(1),
+        ..RangeOptions::default()
+    };
+    changelog_parse(&opts, &range)
 }
 
 // ---------- Dpkg::Substvars (subset) ----------
