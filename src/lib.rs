@@ -770,6 +770,27 @@ pub fn changelog_parse_head() -> Fields {
     changelog_parse(&opts, &range)
 }
 
+/// `changelog_parse(file => $f, changelogformat => $fmt)` in scalar
+/// context — the dpkg-source usage: first entry of an arbitrary
+/// changelog file with an optional forced format. When no range
+/// options are given the reference defaults to `count => 1`.
+pub fn changelog_parse_fields(
+    changelogfile: &str,
+    changelogformat: Option<&str>,
+) -> Fields {
+    let opts = GenChangesOpts {
+        changelogfile: changelogfile.to_string(),
+        changelogformat: changelogformat.map(|s| s.to_string()),
+        ..GenChangesOpts::default()
+    };
+    resolve_changelog_format(&opts);
+    let range = RangeOptions {
+        count: Some(1),
+        ..RangeOptions::default()
+    };
+    changelog_parse(&opts, &range)
+}
+
 // ---------- Dpkg::Substvars (subset) ----------
 
 #[derive(Debug, Default)]
@@ -1462,6 +1483,27 @@ impl Checksums {
             let key = capitalize_field(&format!("checksums-{alg}"));
             fields.set(&key, &self.export_to_string(alg));
         }
+    }
+    /// `export_to_control($fields, use_files_for_md5 => 1)` — the
+    /// md5 sums go to the `Files` field instead of `Checksums-Md5`.
+    pub fn export_to_control_files_md5(&self, fields: &mut Fields) {
+        for alg in ALG_LIST {
+            let key = if alg == "md5" {
+                "Files".to_string()
+            } else {
+                capitalize_field(&format!("checksums-{alg}"))
+            };
+            fields.set(&key, &self.export_to_string(alg));
+        }
+    }
+    /// `$ck->has_file($file)`.
+    pub fn has_file(&self, file: &str) -> bool {
+        self.sizes.contains_key(file)
+    }
+    /// `$ck->has_strong_checksums($file)` — only sha256 is 'strong'
+    /// in the reference's %CHECKSUMS table.
+    pub fn has_strong_checksums(&self, file: &str) -> bool {
+        self.get_checksum(file, "sha256").is_some()
     }
     pub fn get_files(&self) -> &[String] {
         &self.files
