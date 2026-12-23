@@ -661,7 +661,7 @@ fn find_trailer(line: &str) -> Option<String> {
 /// `changelog_parse`'s format resolution: `$options{changelogformat}
 /// //= _changelog_detect_format($options{file})`, then
 /// `ucfirst lc` + `require Dpkg::Changelog::<fmt>` checks.
-fn resolve_changelog_format(opts: &GenChangesOpts) {
+fn resolve_changelog_format(opts: &GenChangesOpts, eval_no: u32) {
     let raw = opts
         .changelogformat
         .clone()
@@ -677,7 +677,7 @@ fn resolve_changelog_format(opts: &GenChangesOpts) {
         error(&format!(
             "changelog format {format} is unknown: Can't locate {module} in @INC \
              (you may need to install the Dpkg::Changelog::{format} module) \
-             (@INC entries checked: {inc}) at (eval 9) line 2.\n"
+             (@INC entries checked: {inc}) at (eval {eval_no}) line 2.\n"
         ));
     }
     // Dpkg::Changelog::Parse ships no `new` — the eval'd
@@ -685,7 +685,7 @@ fn resolve_changelog_format(opts: &GenChangesOpts) {
     if format == "Parse" {
         error(&format!(
             "changelog format {format} is unknown: Can't locate object method \"new\" \
-             via package \"Dpkg::Changelog::{format}\" at (eval 9) line 3.\n"
+             via package \"Dpkg::Changelog::{format}\" at (eval {eval_no}) line 3.\n"
         ));
     }
     // Entry.pm has `new` but is not a Dpkg::Changelog subclass; Debian
@@ -762,7 +762,7 @@ fn changelog_parse(opts: &GenChangesOpts, range: &RangeOptions) -> Fields {
 /// format auto-detected, no compression, count=1.
 pub fn changelog_parse_head() -> Fields {
     let opts = GenChangesOpts::default();
-    resolve_changelog_format(&opts);
+    resolve_changelog_format(&opts, 9);
     let range = RangeOptions {
         count: Some(1),
         ..RangeOptions::default()
@@ -777,13 +777,14 @@ pub fn changelog_parse_head() -> Fields {
 pub fn changelog_parse_fields(
     changelogfile: &str,
     changelogformat: Option<&str>,
+    eval_no: u32,
 ) -> Fields {
     let opts = GenChangesOpts {
         changelogfile: changelogfile.to_string(),
         changelogformat: changelogformat.map(|s| s.to_string()),
         ..GenChangesOpts::default()
     };
-    resolve_changelog_format(&opts);
+    resolve_changelog_format(&opts, eval_no);
     let range = RangeOptions {
         count: Some(1),
         ..RangeOptions::default()
@@ -1558,7 +1559,7 @@ pub fn run(opts: &GenChangesOpts) -> i32 {
     // offset=1, since removed). The changelog format is resolved inside
     // changelog_parse: -F wins, else detected from a `changelog-format:`
     // trailer in the last 4096 bytes of the file.
-    resolve_changelog_format(opts);
+    resolve_changelog_format(opts, 9);
 
     let cur_range = RangeOptions {
         since: opts.since.clone(),
