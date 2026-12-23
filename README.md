@@ -37,4 +37,10 @@ it cannot collide with the corresponding Debian package.
 `tests/build-deb.sh` verifies the package. Flags: `--debug`,
 `--output=DIR`, `--version=VER` (default `0.1.0-1` from `Cargo.toml`).
 
+## What's next
+
+- Declared next milestone: --diffghz, signed changes, architecture mapping
+- Harden edge cases, extend differential tests against the reference behavior, and wire the component into the ISO image / dependent suites.
+- Agent entry points: `AGENTS.md` (rules), `STATUS.md` (current state + fleet connections), `COMPONENT.toml` (contract), `wiki/` (full docs).
+
 ## See Also
