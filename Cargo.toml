@@ -3,6 +3,7 @@ name = "sigmaos-dpkg-genchanges"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
+repository = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-genchanges"
 description = "dpkg-genchanges-compatible .changes file generator"
 
 [lib]
@@ -21,6 +22,6 @@ sha1 = "0.10"
 sha2 = "0.10"
 xz2 = "0.1"
 zstd = "0.13"
-sigmaos_dpkg_shlibs = { package = "sigmaos-dpkg-shlibs", git = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-shlibs.git", rev = "361a6b6a27a00d4884c7da6e7273acc83eefb04c" }
+sigmaos_dpkg_shlibs = { package = "sigmaos-dpkg-shlibs", git = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-shlibs.git", rev = "37c89dd8a9750538373c3f678d550122881e380a" }
 sigmaos_dpkg_architecture = { package = "sigmaos-dpkg-architecture", git = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-architecture.git", rev = "0bcd830c7e03aae1a821d2bc00222bdcadd76d1f" }
 sigmaos_dpkg_parsechangelog = { package = "sigmaos-dpkg-parsechangelog", git = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-parsechangelog.git", rev = "cb5de95615d88a72a8bc8139d65603294b7a3a86" }

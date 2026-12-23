@@ -465,7 +465,7 @@ source = "git+https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-parsechangelo
 [[package]]
 name = "sigmaos-dpkg-shlibs"
 version = "0.1.0"
-source = "git+https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-shlibs.git?rev=361a6b6a27a00d4884c7da6e7273acc83eefb04c#361a6b6a27a00d4884c7da6e7273acc83eefb04c"
+source = "git+https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-shlibs.git?rev=37c89dd8a9750538373c3f678d550122881e380a#37c89dd8a9750538373c3f678d550122881e380a"
 dependencies = [
  "regex",
  "sigmaos-dpkg-architecture 0.1.0 (git+https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-architecture.git?rev=2ac9fba42eeae449666744ea3a4fd1ac34e2d072)",
