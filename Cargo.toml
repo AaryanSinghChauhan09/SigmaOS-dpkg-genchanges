@@ -21,6 +21,6 @@ sha1 = "0.10"
 sha2 = "0.10"
 xz2 = "0.1"
 zstd = "0.13"
-sigmaos_dpkg_shlibs = { package = "sigmaos-dpkg-shlibs", git = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-shlibs.git", rev = "bbbec6dbd9e5fae6a30379760cd44e5e6a02fb75" }
+sigmaos_dpkg_shlibs = { package = "sigmaos-dpkg-shlibs", git = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-shlibs.git", rev = "bbb81d770531b7487559241cfa7f812501aab3b8" }
 sigmaos_dpkg_architecture = { package = "sigmaos-dpkg-architecture", git = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-architecture.git", rev = "0bcd830c7e03aae1a821d2bc00222bdcadd76d1f" }
 sigmaos_dpkg_parsechangelog = { package = "sigmaos-dpkg-parsechangelog", git = "https://github.com/AaryanSinghChauhan09/SigmaOS-dpkg-parsechangelog.git", rev = "cb5de95615d88a72a8bc8139d65603294b7a3a86" }
