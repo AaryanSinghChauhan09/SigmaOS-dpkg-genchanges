@@ -8,10 +8,10 @@ state. Regenerate rather than hand-editing; per-repo truth lives in
 
 - **Component:** SigmaOS-dpkg-genchanges
 - **Description:** dpkg-genchanges-compatible .changes file generator
-- **Implementation:** Rust — 3 source file(s), ~3151 LOC + 3 shell script(s), ~209 LOC
+- **Implementation:** Rust — 3 source file(s), ~3152 LOC + 3 shell script(s), ~209 LOC
 - **Language:** rust · **Maturity:** Implemented
 - **Tests:** `tests/` present · **CI workflows:** 1
-- **Last commit:** chore: declare GPL-3.0-or-later license in manifest (2026-12-23)
+- **Last commit:** skills: add 10-distro parity benchmarks (2026-12-24)
 - **Working tree:** clean
 
 ## Connection status
